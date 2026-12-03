@@ -10,7 +10,9 @@ read from the conversation itself: the folder its recorded `file://` paths name 
 Context comes from `agy acp`: loading a conversation sends a `usage_update` with tokens used
 and the window size. Loading is safe only while nothing runs in that conversation, so it
 happens only when Gemini is idle, one load at a time, and once per change of the conversation
-(the result is cached).
+(the result is cached). agy opens a browser sign-in page whenever it runs logged out, so it is
+never started while agy's own logs say it is logged out, and a failed load is not retried for a
+while.
 """
 import fcntl
 import json
@@ -32,6 +34,9 @@ PRESENCE = f"{AGY}/presence"
 CACHE = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-acp.json")
 ACP_LOCK = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-acp.lock")
 ACP_TIMEOUT_S = 8
+# After a failed load, the same conversation is not tried again for this long.
+BACKOFF_S = 10 * 60
+LOGS = f"{AGY}/log"
 # Metadata can be written a little after the run starts.
 SINCE_SLACK_MS = 5_000
 
@@ -166,6 +171,29 @@ def conversation_for(folder, since):
     return found[0]
 
 
+def agy_logged_out(newest=40):
+    """True when agy's newest print run that got as far as signing in failed to sign in.
+
+    A logged-out print run logs "silent auth failed", then opens the browser to sign in. A run
+    that signs in logs "silent auth succeeded". Runs are read newest first; none decisive means
+    not known to be logged out.
+    """
+    try:
+        names = sorted((n for n in os.listdir(LOGS) if n.startswith("cli-")), reverse=True)[:newest]
+    except Exception:
+        return False
+    for name in names:
+        try:
+            text = open(os.path.join(LOGS, name), errors="replace").read()
+        except Exception:
+            continue
+        ok = max(text.rfind("silent auth succeeded"), text.rfind("authenticated successfully"))
+        failed = max(text.rfind("silent auth failed"), text.rfind("triggering interactive OAuth"))
+        if ok >= 0 or failed >= 0:
+            return failed > ok
+    return False
+
+
 def read_cache():
     try:
         return json.load(open(CACHE))
@@ -237,19 +265,27 @@ def context_of(conversation, folder, running):
     key = f"{conversation['id']}:{conversation['updatedAt']}:{conversation['steps']}"
     cache = read_cache()
     hit = cache.get(conversation["id"])
-    if hit and (hit.get("key") == key or running):
+    if hit and "used" in hit and (hit.get("key") == key or running):
         return hit
+    reading = hit if hit and "used" in hit else None
     if running:
-        return None
+        return reading
+    # A recent failure, or agy logged out: don't start it (it would open a sign-in page).
+    if hit and hit.get("failedAt") and time.time() - hit["failedAt"] < BACKOFF_S:
+        return reading
+    if agy_logged_out():
+        return reading
     # One load at a time across Claude sessions; skip rather than wait.
     with open(ACP_LOCK, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return hit
+            return reading
         usage = acp_usage(conversation["id"], folder)
     if usage is None:
-        return hit
+        cache[conversation["id"]] = {**(reading or {}), "failedAt": time.time()}
+        write_cache(cache)
+        return reading
     entry = {"key": key, "used": usage["used"], "size": usage["size"]}
     cache[conversation["id"]] = entry
     write_cache(cache)
