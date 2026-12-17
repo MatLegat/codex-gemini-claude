@@ -10,6 +10,7 @@ one result is shared through a cache file for a while, and a failure is not retr
 Usage: usage-gemini.py [--json]
 """
 import datetime
+import fcntl
 import json
 import os
 import subprocess
@@ -21,6 +22,7 @@ GROUP = "Gemini Models"
 WINDOWS = {"5h": "5h", "weekly": "Weekly"}
 LOGS = os.path.expanduser("~/.gemini/antigravity-cli/log")
 CACHE = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-usage.json")
+LOCK = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-usage.lock")
 # A shared result is reused this long by every session.
 FRESH_S = 110
 # After a failure, nobody retries for this long.
@@ -104,6 +106,16 @@ def usage():
         return cached.get("windows") or [], cached.get("error") or "recent failure"
     if agy_logged_out():
         return cached.get("windows") or [], "agy is logged out: run `agy` to sign in"
+    # One agy run at a time across Claude sessions; the others keep the last result.
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return cached.get("windows") or [], None if cached.get("windows") else "checking"
+        return fetch(cached, now)
+
+
+def fetch(cached, now):
     try:
         windows = windows_of(read_usage())
     except Exception as err:

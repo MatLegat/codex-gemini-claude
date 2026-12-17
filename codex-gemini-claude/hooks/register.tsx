@@ -79,6 +79,12 @@ const CODEX_START_GRACE_MS = 20_000
 // The agy plugin's wrapper subcommands that run Gemini (not check or help).
 const STARTS_GEMINI_JOB = /agy-run\.sh"?\s+(ask|review|image)(\s|"|$)/
 const GEMINI_START_GRACE_MS = 20_000
+// While Gemini works its conversation is checked every this many ticks (12 s): each check
+// scans processes, which is slow.
+const GEMINI_POLL_TICKS = 48
+// A run whose conversation hasn't been written for this long is taken as over, so a stray
+// process can't keep the checks going.
+const GEMINI_STALE_MS = 10 * 60_000
 
 const claudeBusy = atom({ plugin: 'codex-gemini-claude', key: 'claudeBusy' } as const, false)
 const codexBusy = atom({ plugin: 'codex-gemini-claude', key: 'codexBusy' } as const, false)
@@ -573,7 +579,19 @@ async function refreshCodex($: EngineInterface) {
   await update($, codexBusy, () => running === true || isStarting)
 }
 
-async function refreshGeminiUsage($: EngineInterface) {
+let geminiUsageRefresh: Promise<void> | null = null
+
+function refreshGeminiUsage($: EngineInterface): Promise<void> {
+  if (!geminiUsageRefresh) {
+    geminiUsageRefresh = refreshGeminiUsageOnce($).finally(() => {
+      geminiUsageRefresh = null
+    })
+  }
+
+  return geminiUsageRefresh
+}
+
+async function refreshGeminiUsageOnce($: EngineInterface) {
   const run = await $.process.run(['python3', '-I', script($, 'usage-gemini.py'), '--json'], {
     timeoutMs: 30_000,
   })
@@ -588,7 +606,20 @@ async function refreshGeminiUsage($: EngineInterface) {
   await update($, geminiUsage, () => windows)
 }
 
-async function refreshGemini($: EngineInterface) {
+// The check in flight, if any: a new one waits for it instead of starting another script.
+let geminiRefresh: Promise<void> | null = null
+
+function refreshGemini($: EngineInterface): Promise<void> {
+  if (!geminiRefresh) {
+    geminiRefresh = refreshGeminiOnce($).finally(() => {
+      geminiRefresh = null
+    })
+  }
+
+  return geminiRefresh
+}
+
+async function refreshGeminiOnce($: EngineInterface) {
   const since = await read($, geminiSince)
   // Gemini not started from this session yet: nothing to look for.
   if (since === null) {
@@ -605,13 +636,18 @@ async function refreshGemini($: EngineInterface) {
     return
   }
   const parsed = JSON.parse(run.stdout) as GeminiContext & { running?: boolean; conversation?: string }
-  const { running, ...context } = parsed
-  if (running === true) {
+  const { running: isRunning, ...context } = parsed
+  const now = await $.clock.now()
+  // A run with a conversation not written for a long time is a stray process, not a run.
+  const { updatedAt } = parsed as { updatedAt?: unknown }
+  const isStale = typeof updatedAt === 'number' && now - updatedAt > GEMINI_STALE_MS
+  const running = isRunning === true && !isStale
+  if (running) {
     geminiStartedAt = -Infinity
   }
-  const isStarting = (await $.clock.now()) - geminiStartedAt < GEMINI_START_GRACE_MS
+  const isStarting = now - geminiStartedAt < GEMINI_START_GRACE_MS
   const wasBusy = await read($, geminiBusy)
-  const isBusy = running === true || isStarting
+  const isBusy = running || isStarting
   // Keep the last reading while a new conversation has none yet.
   if (!('error' in context) || !geminiOk(await read($, gemini))) {
     await update($, gemini, () => context as GeminiContext)
@@ -671,9 +707,9 @@ export const register: Register = (on, options) => {
         await update($, frame, n => (n + 1) % 1000)
         if (ticks % BUSY_POLL_TICKS === 0) {
           await refreshCodex($)
-          if (isGeminiBusy) {
-            await refreshGemini($)
-          }
+        }
+        if (isGeminiBusy && ticks % GEMINI_POLL_TICKS === 0) {
+          await refreshGemini($)
         }
       })().catch(() => undefined)
     })

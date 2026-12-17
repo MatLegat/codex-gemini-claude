@@ -84,7 +84,7 @@ Gemini shows only in the `models` layout and in the pane.
   - `usage-gemini.py` runs `agy -p "/usage" --output-format json`, a local command that makes no model call, and keeps the Gemini group's 5-hour and weekly windows.
   - `context-gemini.py` finds the newest Gemini conversation written since this Claude session last started Gemini. While Gemini is idle, it reads that conversation's context over the CLI's Agent Client Protocol server (`agy acp`), at most once per change and one at a time. It never loads a conversation while one is running, so it can't get in the way.
 
-Codex and Gemini context refresh every minute, and every 3 seconds while that model is working. Codex usage refreshes every 5 minutes, Gemini usage every 2 minutes and after each Gemini run. Opening the details always fetches fresh numbers.
+Codex and Gemini context refresh every minute, and while that model is working every 3 seconds (Codex) or 12 seconds (Gemini). Only one Gemini check runs at a time, and all Claude sessions share one process scan, redone at most every 10 seconds. Codex usage refreshes every 5 minutes, Gemini usage every 2 minutes and after each Gemini run. Opening the details always fetches fresh numbers.
 
 The Antigravity CLI records no Claude session, so if you run Gemini by hand while a Claude session runs it, the band may show that conversation instead.
 
@@ -93,6 +93,7 @@ The Antigravity CLI records no Claude session, so if you run Gemini by hand whil
 ```
 claude plugin test codex-gemini-claude
 claude plugin validate codex-gemini-claude
+python3 -m unittest discover -s codex-gemini-claude/scripts/tests
 ```
 
 Most look-and-feel choices, such as colors, ring and bar sizes, and line widths, are constants at the top of [`codex-gemini-claude/hooks/register.tsx`](codex-gemini-claude/hooks/register.tsx).

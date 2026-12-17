@@ -613,6 +613,8 @@ test('models layout (default): Claude, Codex and Gemini groups, then the +/- but
   on('env.get', () => ({ value: '/Users/test' }))
   const scripts: string[][] = []
   let geminiRunning = false
+  // When Gemini's conversation was last written: during the run below.
+  let geminiWrittenAt = 120_000 + 31 * 60_000
   on('process.run', (_, e) => {
     if (e.argv[0] === 'python3') {
       scripts.push(e.argv.slice(2))
@@ -623,7 +625,7 @@ test('models layout (default): Claude, Codex and Gemini groups, then the +/- but
     const name = e.argv[2]?.split('/').pop()
     const answers: Record<string, unknown> = {
       'usage-codex.py': CODEX_USAGE,
-      'context-gemini.py': { ...GEMINI, running: geminiRunning },
+      'context-gemini.py': { ...GEMINI, updatedAt: geminiWrittenAt, running: geminiRunning },
       'usage-gemini.py': GEMINI_USAGE,
     }
 
@@ -697,10 +699,25 @@ test('models layout (default): Claude, Codex and Gemini groups, then the +/- but
   const lookup = scripts.find(s => s[0]?.endsWith('context-gemini.py'))
   expect(lookup?.slice(1)).toEqual(['--json', '--cwd', '/work/repo', '--since', String(120_000 + 10 + 31 * 60_000)])
   expect((await svgs())[8]).toBe('Gemini 5% bar')
-  // Once its run is seen to end, Gemini settles.
+  // Once its run is seen to end, Gemini settles at the next check (every 12 s).
   geminiRunning = false
-  await clock.advance(3000)
+  await clock.advance(12_000)
   expect((await glyphs(ui))[2]).toBe('✦#5C5C5C')
+
+  // A process that looks like a run, in a conversation unwritten for over 10 minutes, is a
+  // stray: once the start's grace is over, Gemini settles instead of being checked forever.
+  geminiRunning = true
+  geminiWrittenAt = 0
+  await $.tool.call({ tool: 'Agent', subagent_type: 'agy:runner', description: 'ask', prompt: 'hi' })
+  await clock.advance(12_000)
+  expect((await glyphs(ui))[2]?.endsWith('#3487FF*')).toBe(true)
+  await clock.advance(12_000)
+  expect((await glyphs(ui))[2]).toBe('✦#5C5C5C')
+  const checks = scripts.filter(s => s[0]?.endsWith('context-gemini.py')).length
+  await clock.advance(60_000)
+  // Settled, it is checked only by the once-a-minute refresh.
+  expect(scripts.filter(s => s[0]?.endsWith('context-gemini.py')).length).toBe(checks + 1)
+  geminiRunning = false
 
   // `+` opens everything, by model, and turns into `-`.
   await ui.press({ key: 'expand' })
@@ -717,7 +734,7 @@ test('models layout (default): Claude, Codex and Gemini groups, then the +/- but
   expect(wrap?.children.map(c => [c.props.width, c.props.minWidth, c.props.flexShrink])).toEqual([[undefined, '33%', 0], [undefined, '33%', 0], [undefined, undefined, 0]])
   // Each heading is followed by its bar or its two rings, then the row's marks.
   expect((await svgs()).slice(0, 9)).toEqual([
-    'Claude 25% bar', 'Claude 12% 58m ring', 'empty — 1w ring',
+    'Claude 25% bar', 'Claude 12% 57m ring', 'empty — 1w ring',
     'Codex 19% bar', 'Codex 81% 1h ring', 'Codex 64% 4d ring',
     'Gemini 5% bar', 'Gemini 40% 2h ring', 'Gemini 10% 5d ring',
   ])

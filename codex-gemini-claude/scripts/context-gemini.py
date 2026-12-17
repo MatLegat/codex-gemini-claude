@@ -34,6 +34,16 @@ PRESENCE = f"{AGY}/presence"
 CACHE = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-acp.json")
 ACP_LOCK = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-acp.lock")
 ACP_TIMEOUT_S = 8
+# The process scan (lsof is slow: it reads every process's open files) is shared by every
+# Claude session through this file and redone at most this often.
+SCAN = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-scan.json")
+SCAN_LOCK = os.path.join(tempfile.gettempdir(), "codex-gemini-claude-scan.lock")
+SCAN_TTL_S = 10
+LSOF_TIMEOUT_S = 4
+# The mod gives the script 20 s. A load (up to ACP_TIMEOUT_S) starts only before this many
+# seconds have passed, so the script ends on its own and leaves no child running.
+LOAD_BEFORE_S = 8
+STARTED = time.time()
 # After a failed load, the same conversation is not tried again for this long.
 BACKOFF_S = 10 * 60
 LOGS = f"{AGY}/log"
@@ -57,42 +67,69 @@ def folder_of(uri):
     return real(unquote(uri[len("file://"):])) if uri.startswith("file://") else None
 
 
-def is_held(conversation):
-    """True while a live process holds the conversation's presence lock open."""
-    path = f"{PRESENCE}/{conversation}.lock"
-    if not os.path.exists(path):
-        return False
+def lsof(args):
+    """lsof's -F output as (pid, name) pairs, or None when it failed or took too long."""
     try:
-        run = subprocess.run(["lsof", "-t", path], capture_output=True, text=True, timeout=5)
-        return bool(run.stdout.strip())
-    except Exception:
-        return False
-
-
-def cwd_of(pid):
-    try:
-        out = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5).stdout
+        run = subprocess.run(["lsof", "-w", "-Fpn", *args], capture_output=True, text=True, timeout=LSOF_TIMEOUT_S)
     except Exception:
         return None
-    names = [line[1:] for line in out.splitlines() if line.startswith("n")]
-    return real(names[0]) if names else None
+    pairs, pid = [], None
+    for line in run.stdout.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and pid:
+            pairs.append((pid, line[1:]))
+    return pairs
 
 
-def print_runs(folder):
-    """Live `agy -p` runs (not `/usage`) working in <folder>: another session's run elsewhere
-    is not this one's."""
+def scan_processes():
+    """What runs now, for every folder: conversations whose presence lock a live process holds
+    open, and the folders of live `agy -p` runs (not `/usage`). Two lsof calls at most."""
+    held = set()
+    for _, name in lsof(["+d", PRESENCE]) or []:
+        if name.endswith(".lock"):
+            held.add(os.path.basename(name)[: -len(".lock")])
     try:
         out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
     except Exception:
-        return False
+        out = ""
+    pids = []
     for line in out.splitlines():
         words = line.split()
         if len(words) < 2 or os.path.basename(words[1]) not in ("agy", "antigravity"):
             continue
         if any(w in ("-p", "--print", "--prompt") for w in words) and "/usage" not in words:
-            if cwd_of(words[0]) == folder:
-                return True
-    return False
+            pids.append(words[0])
+    runs = set()
+    if pids:
+        runs = {real(name) for _, name in lsof(["-a", "-d", "cwd", "-p", ",".join(pids)]) or []}
+
+    return {"at": time.time(), "held": sorted(held), "runs": sorted(runs)}
+
+
+def processes():
+    """The latest process scan, shared by every Claude session: rescanned only when older than
+    SCAN_TTL_S, by one script at a time. While another script scans, the last scan is used."""
+    try:
+        last = json.load(open(SCAN))
+    except Exception:
+        last = None
+    if last and time.time() - last.get("at", 0) < SCAN_TTL_S:
+        return last
+    with open(SCAN_LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return last or {"held": [], "runs": []}
+        scan = scan_processes()
+        try:
+            with open(SCAN + ".tmp", "w") as f:
+                json.dump(scan, f)
+            os.replace(SCAN + ".tmp", SCAN)
+        except Exception:
+            pass
+
+    return scan
 
 
 FILE_URI = re.compile(rb"file://(/[^\s\"'<>\x00-\x1f]+)")
@@ -103,7 +140,8 @@ def recorded_root(cid, depth):
     counts = Counter()
     for suffix in (".db", ".db-wal"):
         try:
-            data = open(f"{CONVERSATIONS}/{cid}{suffix}", "rb").read()
+            with open(f"{CONVERSATIONS}/{cid}{suffix}", "rb") as f:
+                data = f.read()
         except Exception:
             continue
         for match in FILE_URI.finditer(data):
@@ -138,7 +176,7 @@ def recorded_folders():
     return folders
 
 
-def conversation_for(folder, since):
+def conversation_for(folder, since, held):
     recorded = recorded_folders()
     depth = len(folder.split("/")) - 1
     found = []
@@ -167,7 +205,7 @@ def conversation_for(folder, since):
     if not found:
         return None
     # Each `agy -p` starts a new conversation: prefer one still running, then the newest.
-    found.sort(key=lambda c: (is_held(c["id"]), c["updatedAt"]), reverse=True)
+    found.sort(key=lambda c: (c["id"] in held, c["updatedAt"]), reverse=True)
     return found[0]
 
 
@@ -184,7 +222,8 @@ def agy_logged_out(newest=40):
         return False
     for name in names:
         try:
-            text = open(os.path.join(LOGS, name), errors="replace").read()
+            with open(os.path.join(LOGS, name), errors="replace") as f:
+                text = f.read()
         except Exception:
             continue
         ok = max(text.rfind("silent auth succeeded"), text.rfind("authenticated successfully"))
@@ -273,7 +312,7 @@ def context_of(conversation, folder, running):
     # A recent failure, or agy logged out: don't start it (it would open a sign-in page).
     if hit and hit.get("failedAt") and time.time() - hit["failedAt"] < BACKOFF_S:
         return reading
-    if agy_logged_out():
+    if agy_logged_out() or time.time() - STARTED > LOAD_BEFORE_S:
         return reading
     # One load at a time across Claude sessions; skip rather than wait.
     with open(ACP_LOCK, "w") as lock:
@@ -305,14 +344,17 @@ def main():
     if not since:
         done({"error": "No Gemini conversation in this Claude session yet.", "running": False},
              "No Gemini conversation in this Claude session yet.")
-    conversation = conversation_for(folder, int(since))
-    running = print_runs(folder) or bool(conversation and is_held(conversation["id"]))
+    scan = processes()
+    held = set(scan.get("held", []))
+    conversation = conversation_for(folder, int(since), held)
+    running = folder in scan.get("runs", []) or bool(conversation and conversation["id"] in held)
     if not conversation:
         done({"error": "No Gemini conversation in this Claude session yet.", "running": running},
              "No Gemini conversation in this Claude session yet.")
     context = context_of(conversation, folder, running)
     if not context:
-        done({"error": "no context reading yet", "conversation": conversation["id"], "running": running},
+        done({"error": "no context reading yet", "conversation": conversation["id"],
+              "updatedAt": conversation["updatedAt"], "running": running},
              f"Conversation {conversation['id']}: no context reading yet.")
     used, size = context["used"], context["size"]
     percent = round(used / size * 100) if size else 0
